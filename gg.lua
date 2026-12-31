@@ -1,5 +1,3 @@
--- FlouriteHub Free [ BloxFruit ] - Auto Capture hitId + Pure Remote Attack
-
 local CONFIG = {
     enemyFolder = "Enemies",
     busoMarker = "HasBuso",
@@ -60,8 +58,8 @@ local RegisterAttack = Net and Net:FindFirstChild("RE/RegisterAttack")
 local RegisterHit = Net and Net:FindFirstChild("RE/RegisterHit")
 
 local realHitId = nil
-local hitIdReady = false
-local hitIdAttempts = 0
+local computedHitId = nil
+local SendHitsToServer = nil
 
 local function notify(text)
     pcall(function()
@@ -69,7 +67,38 @@ local function notify(text)
     end)
 end
 
--- Hook RegisterHit để bắt hitId thật (chạy TRƯỚC khi auto-trigger)
+-- 1) Tính toán hitId từ chính game (theo 67Client)
+local function computeSessionId()
+    local ok, id = pcall(function()
+        local send = getrenv()._G.SendHitsToServer
+        if not send then return nil end
+        local thread = getupvalues(send)[1]
+        if not thread then return nil end
+        local a = tostring(player.UserId):sub(2, 4)
+        local b = tostring(thread):sub(11, 15)
+        return a .. b
+    end)
+    if ok and type(id) == "string" and #id >= 6 then return id end
+    return nil
+end
+
+-- 2) Lấy SendHitsToServer từ PlayerScripts (theo Duarte-Hub)
+local function getSendHitsToServer()
+    local playerScripts = player:FindFirstChild("PlayerScripts")
+    local localScript = playerScripts and playerScripts:FindFirstChildOfClass("LocalScript")
+    if localScript and getsenv then
+        local ok, env = pcall(getsenv, localScript)
+        if ok and env and env._G.SendHitsToServer then
+            return env._G.SendHitsToServer
+        end
+    end
+    return nil
+end
+
+computedHitId = computeSessionId()
+SendHitsToServer = getSendHitsToServer()
+
+-- 3) Hook RegisterHit để bắt hitId thật (dự phòng cuối)
 if RegisterHit then
     pcall(function()
         if hookmetamethod and getnamecallmethod then
@@ -78,16 +107,11 @@ if RegisterHit then
                 if self == RegisterHit and getnamecallmethod() == "FireServer" then
                     local args = {...}
                     local id = args[4]
-                    if id == nil then
-                        for i = #args, 1, -1 do
-                            local v = args[i]
-                            if type(v) == "string" and #v < 64 then id = v break end
-                            if type(v) == "number" then id = v break end
-                        end
+                    if id == nil and #args == 1 and type(args[1]) == "string" then
+                        id = args[1]
                     end
-                    if id ~= nil and not hitIdReady then
+                    if id ~= nil and not realHitId then
                         realHitId = id
-                        hitIdReady = true
                     end
                 end
                 return oldNamecall(self, ...)
@@ -97,16 +121,11 @@ if RegisterHit then
             hookfunction(RegisterHit.FireServer, function(self, ...)
                 local args = {...}
                 local id = args[4]
-                if id == nil then
-                    for i = #args, 1, -1 do
-                        local v = args[i]
-                        if type(v) == "string" and #v < 64 then id = v break end
-                        if type(v) == "number" then id = v break end
-                    end
+                if id == nil and #args == 1 and type(args[1]) == "string" then
+                    id = args[1]
                 end
-                if id ~= nil and not hitIdReady then
+                if id ~= nil and not realHitId then
                     realHitId = id
-                    hitIdReady = true
                 end
                 return oldFire(self, ...)
             end)
@@ -318,7 +337,7 @@ local function enemiesNear(point, radius, name)
     return list
 end
 
--- ============ REMOTE ATTACK ============
+-- ============ MULTI-METHOD ATTACK ============
 local MELEE_DELAY = { ["Normal"] = 0.4, ["Fast"] = 0.2, ["Super Fast"] = 0.1, ["Extremely Fast"] = 0.03 }
 local meleeMode = "Fast"
 local kills = 0
@@ -327,21 +346,54 @@ local function attackDelay()
 end
 local noToolAt = 0
 
+-- Tấn công 1 mục tiêu: thử lần lượt các phương thức
 local function attackSingle(model)
     if not model then return false end
     local part = model:FindFirstChild("HumanoidRootPart") or model:FindFirstChild("Head")
     if not part then return false end
-    if not (RegisterAttack and RegisterHit and realHitId) then return false end
-    local ok = pcall(function()
-        RegisterAttack:FireServer(0.01)
-        RegisterHit:FireServer(part, {}, nil, realHitId)
-    end)
-    return ok
+
+    -- Phương thức 1: RegisterHit không cần hitId (ưu tiên số 1)
+    if RegisterAttack and RegisterHit then
+        local ok = pcall(function()
+            RegisterAttack:FireServer(0.01)
+            RegisterHit:FireServer(part, {}) -- Chỉ 2 tham số
+        end)
+        if ok then return true end
+    end
+
+    -- Phương thức 2: SendHitsToServer (nếu lấy được)
+    if SendHitsToServer then
+        local ok = pcall(function()
+            SendHitsToServer(part, { {model, part} })
+        end)
+        if ok then return true end
+    end
+
+    -- Phương thức 3: Dùng hitId đã tính toán
+    if RegisterAttack and RegisterHit and computedHitId then
+        local ok = pcall(function()
+            RegisterAttack:FireServer(0.01)
+            RegisterHit:FireServer(part, { {model, part} }, nil, computedHitId)
+        end)
+        if ok then return true end
+    end
+
+    -- Phương thức 4: Dùng hitId đã hook được (dự phòng cuối)
+    if RegisterAttack and RegisterHit and realHitId then
+        local ok = pcall(function()
+            RegisterAttack:FireServer(0.01)
+            RegisterHit:FireServer(part, { {model, part} }, nil, realHitId)
+        end)
+        if ok then return true end
+    end
+
+    return false
 end
 
+-- Tấn công nhiều mục tiêu (AOE)
 local function attackGroup(mobs)
     if not mobs or not mobs[1] then return false end
-    if not (RegisterAttack and RegisterHit and realHitId) then return false end
+
     local hits, firstPart = {}, nil
     for _, m in ipairs(mobs) do
         local p = m:FindFirstChild("HumanoidRootPart") or m:FindFirstChild("Head")
@@ -351,66 +403,44 @@ local function attackGroup(mobs)
         end
     end
     if not firstPart then return false end
-    local ok = pcall(function()
-        RegisterAttack:FireServer(0.01)
-        RegisterHit:FireServer(firstPart, hits, nil, realHitId)
-    end)
-    return ok
-end
 
-local function autoTriggerFirstAttack()
-    local _, hum, root = character()
-    if not root then return false end
-
-    -- Ưu tiên tool:Activate() - KHÔNG phải PE
-    local tool = equip()
-    if tool then
-        local ok = pcall(function() tool:Activate() end)
+    -- Phương thức 1
+    if RegisterAttack and RegisterHit then
+        local ok = pcall(function()
+            RegisterAttack:FireServer(0.01)
+            RegisterHit:FireServer(firstPart, hits)
+        end)
         if ok then return true end
     end
 
-    -- Melee: tap vùng nút đánh (góc phải dưới)
-    local vim = game:GetService("VirtualInputManager")
-    local screen = workspace.CurrentCamera.ViewportSize
-    local positions = {
-        Vector2.new(screen.X - 90, screen.Y - 90),   -- nút đánh mobile (phải dưới)
-        Vector2.new(screen.X - 70, screen.Y - 70),   -- gần nút hơn
-        Vector2.new(screen.X * 0.5, screen.Y * 0.6), -- giữa màn hình (PC)
-    }
-    for _, pos in ipairs(positions) do
+    -- Phương thức 2
+    if SendHitsToServer then
         local ok = pcall(function()
-            vim:SendTouchEvent(1, 0, pos.X, pos.Y)
-            task.wait(0.08)
-            vim:SendTouchEvent(1, 2, pos.X, pos.Y)
+            SendHitsToServer(firstPart, hits)
         end)
-        if ok then
-            task.wait(0.3)
-            if hitIdReady then return true end
-        end
+        if ok then return true end
     end
-    return hitIdReady
+
+    -- Phương thức 3
+    if RegisterAttack and RegisterHit and computedHitId then
+        local ok = pcall(function()
+            RegisterAttack:FireServer(0.01)
+            RegisterHit:FireServer(firstPart, hits, nil, computedHitId)
+        end)
+        if ok then return true end
+    end
+
+    -- Phương thức 4
+    if RegisterAttack and RegisterHit and realHitId then
+        local ok = pcall(function()
+            RegisterAttack:FireServer(0.01)
+            RegisterHit:FireServer(firstPart, hits, nil, realHitId)
+        end)
+        if ok then return true end
+    end
+
+    return false
 end
-
--- Chạy vòng lặp auto-trigger ngay khi character sẵn sàng
-task.spawn(function()
-    while alive and not character() do task.wait(0.5) end
-    task.wait(1) -- đợi thêm để backpack load xong
-    if hitIdReady then return end
-
-    notify("Đang tự đánh lần đầu để lấy hitId...")
-    for attempt = 1, 20 do
-        if not alive or hitIdReady then break end
-        hitIdAttempts = attempt
-        autoTriggerFirstAttack()
-        task.wait(1.5)
-    end
-
-    if hitIdReady then
-        notify("✔ Đã bắt được hitId: " .. tostring(realHitId) .. " - Sẵn sàng farm remote!")
-    else
-        notify("⚠ Chưa bắt được hitId sau 30s. Hãy đánh thường 1 lần bằng tay (hoặc đứng gần quái rồi bật Farm).")
-    end
-end)
 
 -- ============ KILL LOOP ============
 local function kill(model, stillWanted)
@@ -440,7 +470,7 @@ local function kill(model, stillWanted)
         if arrived(goal()) then
             local tool = equip()
             if tool then
-                if hitIdReady then attackSingle(model) end
+                attackSingle(model)
             elseif os.clock() - noToolAt > 10 then
                 noToolAt = os.clock()
                 notify("Không có vũ khí loại " .. tostring(state.weapon) .. " trong túi")
@@ -511,7 +541,7 @@ local function bossQuestFor(name)
     end
 end
 
--- ============ MAIN FARM LOOP ============
+-- ============ MAIN FARM LOOP (KHÔNG CHỜ HITID) ============
 task.spawn(function()
     local warned = 0
     local function warnOnce(text)
@@ -519,7 +549,6 @@ task.spawn(function()
     end
     while alive do
         local ok, err = pcall(function()
-            if not hitIdReady then return end -- chưa có hitId thì chưa farm
             local bossWanted = function() return state.boss end
             local boss = state.boss and state.bossName and findEnemy(state.bossName)
             if boss then
@@ -579,7 +608,7 @@ end)
 -- ============ MOB AURA ============
 task.spawn(function()
     while alive do
-        if state.aura and not farming() and hitIdReady then
+        if state.aura and not farming() then
             local _, _, root = character()
             local mobs = root and enemiesNear(root.Position, CONFIG.auraRadius)
             if mobs and mobs[1] then
@@ -615,7 +644,7 @@ end
 local screen = workspace.CurrentCamera.ViewportSize
 local Window = Fluent:CreateWindow({
     Title = "FlouriteHub Free [  BloxFruit ]",
-    SubTitle = "Auto Capture hitId + Remote Attack",
+    SubTitle = "Multi-Method Remote Attack",
     TabWidth = 120,
     Size = UDim2.fromOffset(
         math.min(520, math.max(420, screen.X - 40)),
@@ -637,7 +666,7 @@ local function toggle(tab, id, title, key)
 end
 
 Settings:AddSection("Remote Attack")
-local remoteStatus = Settings:AddParagraph({ Title = "Trạng thái hitId", Content = "Đang chờ tự đánh lần đầu..." })
+Settings:AddParagraph({ Title = "Trạng thái", Content = "Tự động thử RegisterHit không cần hitId, SendHitsToServer, hitId tính toán và hook dự phòng." })
 
 Settings:AddSection("Weapon Settings")
 Settings:AddDropdown("Weapon", { Title = "Select Weapon", Values = { "Melee", "Sword", "Gun", "Blox Fruit" }, Multi = false, Default = 1 })
@@ -660,28 +689,6 @@ numberSetting("Aura", "Tầm Aura", "auraRadius", { 20, 30, 40, 50, 60 })
 numberSetting("Bring", "Tầm Bring", "bringRadius", { 100, 150, 250, 350 })
 Settings:AddDropdown("MeleeMode", { Title = "Tốc độ đánh", Values = { "Normal", "Fast", "Super Fast", "Extremely Fast" }, Multi = false, Default = 2 })
     :OnChanged(function(v) meleeMode = v end)
-
-Settings:AddButton({ Title = "Ép tự đánh lại (tìm hitId)", Callback = function()
-    if hitIdReady then
-        notify("Đã có hitId rồi: " .. tostring(realHitId))
-        return
-    end
-    autoTriggerFirstAttack()
-end })
-
--- Cập nhật trạng thái hitId liên tục
-task.spawn(function()
-    while alive do
-        local msg
-        if hitIdReady then
-            msg = "✔ Đã bắt được hitId: " .. tostring(realHitId) .. "\nRemote attack sẵn sàng!"
-        else
-            msg = "⏳ Đang chờ bắt hitId (lần thử " .. hitIdAttempts .. ")\nScript sẽ tự đánh để lấy hitId..."
-        end
-        pcall(function() remoteStatus:SetDesc(msg) end)
-        task.wait(1)
-    end
-end)
 
 -- ============ FARM TAB ============
 Farm:AddSection("Farm")
